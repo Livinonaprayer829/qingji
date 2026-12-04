@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -19,11 +21,23 @@ class _SyncScreenState extends ConsumerState<SyncScreen> {
   /// 最近一次同步的错误原文（常驻显示，方便截图定位；不做"一闪就没"的 toast）
   String? _err;
 
+  /// 每 2 秒刷新一次"自动同步状态"那一行
+  Timer? _tick;
+
   @override
   void initState() {
     super.initState();
+    _tick = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (mounted) setState(() {});
+    });
     _err = ref.read(appDataProvider.notifier).lastSyncError;
     _loadCloud();
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    super.dispose();
   }
 
   bool get _signedIn => Supabase.instance.client.auth.currentSession != null;
@@ -246,6 +260,26 @@ class _SyncScreenState extends ConsumerState<SyncScreen> {
               child: const Text('从云端下载'),
             ),
             const SizedBox(height: 10),
+            // 自动同步状态：实时通道有没有收到事件、上次自动同步多久前
+            Builder(builder: (_) {
+              final n = ref.read(appDataProvider.notifier);
+              final last = n.lastAutoSyncAt;
+              final ago = last == null
+                  ? '尚未'
+                  : '${DateTime.now().difference(last).inSeconds} 秒前';
+              return Text(
+                (n.realtimeConnected
+                        ? '实时通道：已连接 · 收到变更 ${n.realtimeEventCount} 次'
+                        : '实时通道：未连接（用 5 秒轮询兜底）') +
+                    ' · 自动同步 $ago · 上次拉取 ${n.lastPullMs}ms/${n.lastPullRows} 条',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: n.realtimeConnected
+                      ? const Color(0xFF2F8F6F)
+                      : Colors.grey.shade600,
+                ),
+              );
+            }),
             if (_err != null) ...[
               const SizedBox(height: 4),
               Container(

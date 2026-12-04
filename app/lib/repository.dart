@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -76,8 +77,190 @@ class DataRepository {
   final Map<String, DateTime> _tombstones = {};
   bool _tombstonesLoaded = false;
 
-  /// 云端"标记删除"失败的 id，下次同步重试
+  /// 云端"标记删除"失败的 id，下次同步重试（旧的按条重试方式，已被
+  /// `flushPendingDeletions()` 的持久化批量队列取代）
   final Set<String> _pendingDeletionPush = {};
+
+  /// 同名去重时被丢弃的账户/分类 id —— 需要在云端真删，
+  /// 否则云端会一直残留这些垃圾行（界面虽已过滤，但每次同步都要重新过滤一遍）。
+  final Set<String> _pendingAccountDeletes = {};
+  final Set<String> _pendingCategoryDeletes = {};
+
+  Future<void> _flushDedupDeletes() async {
+    if (!isSignedIn) return;
+    if (_pendingAccountDeletes.isEmpty && _pendingCategoryDeletes.isEmpty) return;
+
+    final accIds = List<String>.from(_pendingAccountDeletes);
+    final catIds = List<String>.from(_pendingCategoryDeletes);
+    for (final id in accIds) {
+      try {
+        await _sb.from('accounts').delete().eq('id', id);
+        _pendingAccountDeletes.remove(id);
+      } catch (_) {}
+    }
+    for (final id in catIds) {
+      try {
+        await _sb.from('categories').delete().eq('id', id);
+        _pendingCategoryDeletes.remove(id);
+      } catch (_) {}
+    }
+  }
+
+  // ---------------- 增量拉取游标（自动同步用） ----------------
+  //
+  // 定时轮询若每次全量拉（250+ 条），5 秒一次就是几十 MB/小时。
+  // 这里只问"比游标更新的行"，没变化时几乎 0 数据。
+  static const _cursorKey = 'sync_cursor_v2';
+  DateTime? _syncCursor;
+  bool _cursorLoaded = false;
+
+  Future<void> _loadCursor() async {
+    if (_cursorLoaded) return;
+    _cursorLoaded = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _syncCursor = DateTime.tryParse(prefs.getString(_cursorKey) ?? '');
+    } catch (_) {}
+  }
+
+  Future<void> _saveCursor(DateTime t) async {
+    _syncCursor = t;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_cursorKey, t.toUtc().toIso8601String());
+    } catch (_) {}
+  }
+
+  /// 拉取"自上次同步以来有变化"的数据（自动同步用，**只拉不推**）。
+  ///
+  /// 返回的是**增量**，调用方必须用 `mergeWithCloud` 合并，不能直接覆盖本地。
+  /// 网络错误/未登录返回 null；没有变化返回的 AppData 全为空列表。
+  // 供同步页展示的指标
+  int lastPullMs = 0;
+  int lastPullRows = 0;
+  DateTime? lastPullAt;
+
+  /// [seedCursorFromLocal]：游标为空时用什么时间点作为起点。
+  /// 冷启动应传"本地数据里最大的 updatedAt"——这样只需要拉比本地新的行，
+  /// **不会退化成全量**（全量跨境 12 秒，增量只要 1.5 秒）。
+  Future<AppData?> pullChangesIncremental({DateTime? seedCursorFromLocal}) async {
+    if (!isSignedIn) return null;
+    final sw = Stopwatch()..start();
+    await _ensureTombstones();
+    await _loadCursor();
+    lastTombstonesAdded = 0;
+
+    // 游标为空时**用本地最新数据的 updatedAt 作为起点**，而不是退化成全量：
+    // 本地已经有的 289 条不需要再拉一遍（全量跨境 12 秒，增量只要 1.5 秒）。
+    final since = _syncCursor ?? seedCursorFromLocal;
+    // 往回多看 10 分钟：两端手机时钟未必完全同步，而写入的 updated_at 是**客户端时间**，
+    // 时钟偏慢的那台写进来的行，用严格边界就会被漏掉（表现为"有时同步、有时不动"）。
+    // 合并是幂等的，多拉几行无害。
+    final from = since?.subtract(const Duration(minutes: 10));
+
+    try {
+      final isFull = from == null;
+      final iso = from?.toUtc().toIso8601String() ?? '';
+      debugPrint('[sync] pull mode=${isFull ? 'FULL' : 'DELTA'} '
+          'cursor=${_syncCursor != null ? 'saved' : (seedCursorFromLocal != null ? 'seed' : 'none')}');
+
+      // ⚠️ 四张表**并发**拉：串行时每次要过一遍反代，4 个往返就是 4 倍延迟
+      // （实测这是"要 20 多秒"的主因之一）。
+      Future<List> sel(String table) async {
+        final base = _sb.from(table).select();
+        final dynamic res =
+            isFull ? await base : await base.gt('updated_at', iso);
+        return res as List;
+      }
+
+      Future<List> selSafe(String table) async {
+        try {
+          return await sel(table);
+        } catch (_) {
+          return const []; // 例如 loans 表还没建
+        }
+      }
+
+      final results = await Future.wait<List>([
+        selSafe('accounts'),
+        selSafe('categories'),
+        selSafe('transactions'),
+        selSafe('loans'),
+      ]);
+      final acc = results[0];
+      final cat = results[1];
+      final tx = results[2];
+      final loan = results[3];
+
+      DateTime? maxSeen;
+      void seen(Object? raw) {
+        final t = DateTime.tryParse((raw ?? '').toString());
+        if (t == null) return;
+        if (maxSeen == null || t.isAfter(maxSeen!)) maxSeen = t;
+      }
+
+      final liveTx = <Txn>[];
+      for (final e in (tx as List)) {
+        final m = Map<String, dynamic>.from(e as Map);
+        seen(m['updated_at']);
+        final id = (m['id'] ?? '').toString();
+        if (m['deleted_at'] != null) {
+          _markTombstone(id);
+          continue;
+        }
+        if (id.isNotEmpty && isTombstoned(id)) continue;
+        liveTx.add(Txn.fromCloud(m));
+      }
+
+      final liveLoans = <Loan>[];
+      for (final e in (loan as List)) {
+        final m = Map<String, dynamic>.from(e as Map);
+        seen(m['updated_at']);
+        final id = (m['id'] ?? '').toString();
+        if (m['deleted_at'] != null) {
+          _markTombstone(id);
+          continue;
+        }
+        if (id.isNotEmpty && isTombstoned(id)) continue;
+        liveLoans.add(Loan.fromCloud(m));
+      }
+
+      final accs = <Account>[];
+      for (final e in (acc as List)) {
+        final m = Map<String, dynamic>.from(e as Map);
+        seen(m['updated_at']);
+        accs.add(Account.fromCloud(m));
+      }
+      final cats = <Category>[];
+      for (final e in (cat as List)) {
+        final m = Map<String, dynamic>.from(e as Map);
+        seen(m['updated_at']);
+        cats.add(Category.fromCloud(m));
+      }
+
+      if (_tombstones.isNotEmpty) await _saveTombstones();
+      final cursor = maxSeen;
+      if (cursor != null) {
+        await _saveCursor(cursor);
+      } else if (isFull) {
+        // 云端一条都没有也要留个起点，否则下次又判成"全量"
+        await _saveCursor(DateTime.now());
+      }
+
+      lastPullMs = sw.elapsedMilliseconds;
+      lastPullRows = liveTx.length + liveLoans.length + accs.length + cats.length;
+      lastPullAt = DateTime.now();
+
+      return AppData(
+        accounts: accs,
+        categories: cats,
+        transactions: liveTx,
+        loans: liveLoans,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
 
   Future<void> _ensureTombstones() async {
     if (_tombstonesLoaded) return;
@@ -107,6 +290,24 @@ class DataRepository {
 
   bool isTombstoned(String id) => _tombstones.containsKey(id);
 
+  /// 本轮拉取新识别出的"被删除"记录数。
+  /// ⚠️ 只有删除发生时，拉回来的**活数据是空的**（全被墓碑过滤掉），
+  /// 如果调用方只看 `delta.isEmpty` 就直接返回，界面永远不会刷新 ——
+  /// 表现就是"另一台删了，这台还在"。
+  int lastTombstonesAdded = 0;
+
+  /// 按墓碑过滤掉已删除的记录（用于"只有删除"的增量场景）
+  AppData withoutDeleted(AppData d) => d.copyWith(
+        transactions: d.transactions.where((t) => !isTombstoned(t.id)).toList(),
+        loans: d.loans.where((l) => !isTombstoned(l.id)).toList(),
+      );
+
+  void _markTombstone(String id) {
+    if (id.isEmpty) return;
+    if (!_tombstones.containsKey(id)) lastTombstonesAdded++;
+    _tombstones[id] = DateTime.now();
+  }
+
   Future<void> _addTombstone(String id) async {
     await _ensureTombstones();
     _tombstones[id] = DateTime.now();
@@ -116,26 +317,147 @@ class DataRepository {
   /// 记账：标记删除（本地墓碑 + 云端标 deleted_at）
   Future<void> markTxnDeleted(String id) async {
     await _addTombstone(id);
-    await _pushDeletionMark(id, 'transactions');
+    await _enqueueDeletion(id, 'transactions');
   }
 
   /// 借还：标记删除
   Future<void> markLoanDeleted(String id) async {
     await _addTombstone(id);
-    await _pushDeletionMark(id, 'loans');
+    await _enqueueDeletion(id, 'loans');
   }
 
-  /// 云端把某行标成 deleted_at（不真删，其他设备才学得到）
-  Future<void> _pushDeletionMark(String id, String table) async {
-    final uid = userId;
-    if (uid == null) return;
+  // ---------------- 删除标记队列（持久化 + 批量重试） ----------------
+  //
+  // 为什么需要它：每条删除是一次 POST（跨境约 1.4 秒）。连着删很多条时，
+  // 部分请求会失败（reset/超时）。如果只在内存里记着"待重试"，
+  // App 一重启就丢 ⇒ 云端那些行还活着 ⇒ 别的设备永远看不到删除。
+  static const _pendingDelKey = 'pending_delete_ids_v1';
+  final Set<String> _pendingTxnDel = {};
+  final Set<String> _pendingLoanDel = {};
+  bool _pendingDelLoaded = false;
+
+  Future<void> _loadPendingDels() async {
+    if (_pendingDelLoaded) return;
+    _pendingDelLoaded = true;
     try {
-      await _sb.from(table).update(
-          {'deleted_at': DateTime.now().toUtc().toIso8601String()}).eq('id', id);
-    } catch (_) {
-      // 列还没加 / 网络问题：记下来，下次同步重试
-      _pendingDeletionPush.add(id);
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_pendingDelKey);
+      if (raw == null) return;
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      for (final v in (map['txn'] as List? ?? [])) {
+        _pendingTxnDel.add(v.toString());
+      }
+      for (final v in (map['loan'] as List? ?? [])) {
+        _pendingLoanDel.add(v.toString());
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _savePendingDels() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _pendingDelKey,
+        jsonEncode({'txn': _pendingTxnDel.toList(), 'loan': _pendingLoanDel.toList()}),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _enqueueDeletion(String id, String table) async {
+    await _loadPendingDels();
+    if (table == 'loans') {
+      _pendingLoanDel.add(id);
+    } else {
+      _pendingTxnDel.add(id);
     }
+    await _savePendingDels();
+    // 尽力立刻推一次（不 await，避免删一条要等 1.4 秒）
+    unawaited(flushPendingDeletions());
+  }
+
+  /// 把队列里的删除标记**批量**推到云端（一次请求标记多条）。
+  /// 由轮询每轮调用（队列为空时是空操作），保证失败后一定会被重试。
+  Future<void> flushPendingDeletions() async {
+    if (!isSignedIn) return;
+    if (_flushingDels) return;
+    _flushingDels = true;
+    try {
+      await _flushPendingDeletionsInner();
+    } finally {
+      _flushingDels = false;
+    }
+  }
+
+  bool _flushingDels = false;
+
+  Future<void> _flushPendingDeletionsInner() async {
+    await _loadPendingDels();
+    if (_pendingTxnDel.isEmpty && _pendingLoanDel.isEmpty) return;
+
+    final now = DateTime.now().toUtc().toIso8601String();
+    const chunk = 30;
+
+    Future<void> flushOne(Set<String> pending, String table) async {
+      final ids = pending.toList();
+      for (var i = 0; i < ids.length; i += chunk) {
+        final slice =
+            ids.sublist(i, (i + chunk) > ids.length ? ids.length : i + chunk);
+        try {
+          await _sb
+              .from(table)
+              .update({'deleted_at': now})
+              .inFilter('id', slice)
+              .timeout(const Duration(seconds: 12));
+          pending.removeAll(slice);
+        } catch (e) {
+          debugPrint('[sync] flush delete failed ($table, ${slice.length}): $e');
+        }
+      }
+    }
+
+    await flushOne(_pendingTxnDel, 'transactions');
+    await flushOne(_pendingLoanDel, 'loans');
+    await _savePendingDels();
+    debugPrint('[sync] flush deletes done, remain='
+        '${_pendingTxnDel.length + _pendingLoanDel.length}');
+  }
+
+  /// 把**本地已有的墓碑**批量补推到云端。
+  ///
+  /// 修复历史问题：早期版本的批量删除如果没成功送达云端，本地墓碑还在，
+  /// 但云端那些行仍是"活着"的 ⇒ 其他设备永远看不到删除。
+  /// 每次启动调用一次即可（幂等，已删除的行再标记一次无害）。
+  Future<void> pushTombstonesToCloud() async {
+    if (!isSignedIn) return;
+    await _ensureTombstones();
+    if (_tombstones.isEmpty) return;
+
+    final ids = _tombstones.keys.toList();
+    final now = DateTime.now().toUtc().toIso8601String();
+    const chunk = 30;
+    var ok = 0;
+    for (var i = 0; i < ids.length; i += chunk) {
+      final slice =
+          ids.sublist(i, (i + chunk) > ids.length ? ids.length : i + chunk);
+      for (final table in const ['transactions', 'loans']) {
+        try {
+          await _sb
+              .from(table)
+              .update({'deleted_at': now})
+              .inFilter('id', slice)
+              .timeout(const Duration(seconds: 12));
+          ok++;
+        } catch (e) {
+          debugPrint('[sync] tombstone push failed ($table): $e');
+        }
+      }
+    }
+    debugPrint('[sync] tombstones pushed: ${ids.length} ids, $ok batches');
+  }
+
+  /// 兼容旧调用
+  Future<void> _pushDeletionMark(String id, String table) async {
+    await _enqueueDeletion(id, table);
   }
 
   // ---------------- 全局默认记账账户(本地偏好,不参与云同步) ----------------
@@ -335,18 +657,28 @@ class DataRepository {
     if (!isSignedIn) return null;
     await _ensureTombstones();
     try {
-      final acc = await _sb.from('accounts').select();
-      final cat = await _sb.from('categories').select();
-      final tx = await _sb.from('transactions').select();
-      // loans 表可能尚未在 Supabase 创建(用户未跑 schema.sql)。
-      // 单独容错:拉不到就当空列表,绝不让借还表把记账主流程的同步整体拖成失败。
-      List loan = const [];
-      try {
-        loan = (await _sb.from('loans').select()) as List;
-      } catch (e) {
-        lastLoansError = e.toString();
-        loan = const [];
+      // ⚠️ 四张表**并发**拉：串行的话每张要过一个反代往返（约 1.4s），
+      // 光这一项就是 5~6 秒，冷启动全卡在这。
+      Future<List> selSafe(String table) async {
+        try {
+          final res = await _sb.from(table).select();
+          return res as List;
+        } catch (e) {
+          if (table == 'loans') lastLoansError = e.toString();
+          return const [];
+        }
       }
+
+      final results = await Future.wait<List>([
+        selSafe('accounts'),
+        selSafe('categories'),
+        selSafe('transactions'),
+        selSafe('loans'),
+      ]);
+      final acc = results[0];
+      final cat = results[1];
+      final tx = results[2];
+      final loan = results[3];
 
       // 云端 deleted_at 非空的行 = 在别的设备上删掉的。
       // 把它们记进本地墓碑（这样本机也会删掉），并且**不进 AppData**。
@@ -355,7 +687,7 @@ class DataRepository {
         final m = Map<String, dynamic>.from(e as Map);
         final id = (m['id'] ?? '').toString();
         if (m['deleted_at'] != null) {
-          if (id.isNotEmpty) _tombstones[id] = DateTime.now();
+          _markTombstone(id);
           continue;
         }
         if (id.isNotEmpty && isTombstoned(id)) continue;
@@ -367,7 +699,7 @@ class DataRepository {
         final m = Map<String, dynamic>.from(e as Map);
         final id = (m['id'] ?? '').toString();
         if (m['deleted_at'] != null) {
-          if (id.isNotEmpty) _tombstones[id] = DateTime.now();
+          _markTombstone(id);
           continue;
         }
         if (id.isNotEmpty && isTombstoned(id)) continue;
@@ -477,7 +809,10 @@ class DataRepository {
   }
 
   /// 补齐内置账户:缺失则补齐,同名重复则归并(保留内置固定 id,交易 accountId 一并迁移)
-  Future<AppData> ensureBuiltInAccounts(AppData local) async {
+  /// [pushToCloud] 为 false 时只做本地归一，不发任何网络请求
+  /// （冷启动用：避免逐条 POST 把初始化拖成几十秒）。
+  Future<AppData> ensureBuiltInAccounts(AppData local,
+      {bool pushToCloud = true}) async {
     final builtIns = builtInAccounts();
     final builtInIds = {for (final a in builtIns) a.id};
     var accs = List<Account>.from(local.accounts);
@@ -560,7 +895,7 @@ class DataRepository {
     final merged = local.copyWith(accounts: accs, transactions: txns);
     await saveLocal(merged);
     // 与分类一致：云端清理是尽力而为，不能因为它抛错而让归一结果丢失
-    if (isSignedIn) {
+    if (isSignedIn && pushToCloud) {
       try {
         await pushAccounts(accs);
         for (final t in changedTxns) await pushTxn(t);
@@ -576,8 +911,9 @@ class DataRepository {
   /// 1) 旧"居家"就地改名"其他"(保留 id,交易关联不断)
   /// 2) 清理同名重复分类(如曾出现的双"其他"):保留内置固定 id 的那条,其余把交易归并到保留条后删除
   /// 3) 把标准集中仍缺失的分类补齐
-  /// 已登录时同步推云端。返回补齐后的数据。
-  Future<AppData> ensureBuiltInCategories(AppData local) async {
+  /// 已登录时同步推云端（[pushToCloud]=false 时只做本地归一，冷启动用）。
+  Future<AppData> ensureBuiltInCategories(AppData local,
+      {bool pushToCloud = true}) async {
     final builtIns = builtInCategories();
     final builtInIds = {for (final b in builtIns) b.id};
     var cats = List<Category>.from(local.categories);
@@ -632,7 +968,7 @@ class DataRepository {
     await saveLocal(merged);
     // 清理云端多余分类是"尽力而为"：删不掉也不能让整个同步/归一流程抛错，
     // 否则界面会停在"带重复分类"的旧状态上。
-    if (isSignedIn) {
+    if (isSignedIn && pushToCloud) {
       try {
         await pushCategories(cats);
         for (final t in changedTxns) {
@@ -690,38 +1026,77 @@ class DataRepository {
   /// 最近一次全量推送的错误（供同步页展示；null = 成功）
   String? lastPushError;
 
-  /// 全量推送(新用户首次把本地示例数据上传到云端)
+  /// 带重试的推送：反代偶发 reset（SocketException errno 104）时重试一两次基本都能过。
+  /// 每次尝试带 10 秒超时——否则一条卡住会把整批推送（以及后续同步）全拖住。
+  Future<T> _withRetry<T>(Future<T> Function() fn) async {
+    var attempt = 0;
+    while (true) {
+      try {
+        return await fn().timeout(const Duration(seconds: 10));
+      } catch (e) {
+        attempt++;
+        if (attempt > 2) rethrow;
+        await Future.delayed(Duration(milliseconds: 400 * attempt));
+      }
+    }
+  }
+
+  /// 全量推送（新用户首次上传 / 强制覆盖上传）
   /// 注意:内置账户/分类不上云,避免多用户因固定 id 冲突触发 RLS 错误
   ///
-  /// 单条失败**不再中断整批**：逐条记错、最后汇总抛一次，
-  /// 这样几百条流水里坏了一条，不会让整个同步流程报废。
-  /// 流水按 10 条并发推，避免 200+ 条串行导致代理层超时。
-  Future<void> pushAll(AppData data) async {
+  /// 单条失败**不中断整批**：逐条记错、最后汇总，几百条里坏一条不会让同步报废。
+  /// 并发降到 **3**：实测 10 并发会被反代直接 reset（errno 104），3 并发稳定。
+  ///
+  /// [onlyDiffAgainst] 传入云端快照时，**只推"云端没有"或"本地更新"的行**，
+  /// 避免每次同步都把 277 条重复 upsert（既慢又容易触发 reset）。
+  Future<void> pushAll(AppData data, {AppData? onlyDiffAgainst}) async {
+    final cloud = onlyDiffAgainst;
+    final cloudAcc =
+        cloud == null ? null : {for (final a in cloud.accounts) a.id: a.updatedAt};
+    final cloudCat =
+        cloud == null ? null : {for (final c in cloud.categories) c.id: c.updatedAt};
+    final cloudTx =
+        cloud == null ? null : {for (final t in cloud.transactions) t.id: t.updatedAt};
+    final cloudLoan =
+        cloud == null ? null : {for (final l in cloud.loans) l.id: l.updatedAt};
+
+    bool needsPush(String id, DateTime at, Map<String, DateTime>? existing) {
+      if (existing == null) return true;
+      final c = existing[id];
+      return c == null || at.isAfter(c);
+    }
+
     final errs = <String>[];
 
     for (final a in data.accounts) {
       if (_isBuiltInAccount(a.id)) continue;
+      if (!needsPush(a.id, a.updatedAt, cloudAcc)) continue;
       try {
-        await pushAccount(a);
+        await _withRetry(() => pushAccount(a));
       } catch (e) {
         errs.add('账户「${a.name}」: $e');
       }
     }
     for (final c in data.categories) {
       if (_isBuiltInCategory(c.id)) continue;
+      if (!needsPush(c.id, c.updatedAt, cloudCat)) continue;
       try {
-        await pushCategory(c);
+        await _withRetry(() => pushCategory(c));
       } catch (e) {
         errs.add('分类「${c.name}」: $e');
       }
     }
 
-    const batchSize = 10;
-    for (var i = 0; i < data.transactions.length; i += batchSize) {
-      final slice = data.transactions.skip(i).take(batchSize).toList();
+    // 3 个一批：并发太高会被反代 reset
+    const batchSize = 3;
+    final txToPush = data.transactions
+        .where((t) => needsPush(t.id, t.updatedAt, cloudTx))
+        .toList();
+    for (var i = 0; i < txToPush.length; i += batchSize) {
+      final slice = txToPush.skip(i).take(batchSize).toList();
       final results = await Future.wait(slice.map((t) async {
         try {
-          await pushTxn(t);
+          await _withRetry(() => pushTxn(t));
           return null;
         } catch (e) {
           return '流水 ${t.date.year}/${t.date.month}/${t.date.day}: $e';
@@ -733,8 +1108,9 @@ class DataRepository {
     }
 
     for (final l in data.loans) {
+      if (!needsPush(l.id, l.updatedAt, cloudLoan)) continue;
       try {
-        await pushLoan(l);
+        await _withRetry(() => pushLoan(l));
       } catch (e) {
         errs.add('借还「${l.person}」: $e');
       }
@@ -742,27 +1118,11 @@ class DataRepository {
 
     lastPushError = errs.isEmpty ? null : errs.first;
 
-    // 重试之前"标记删除"失败的（列刚加好 / 当时网络抖动）
-    if (_pendingDeletionPush.isNotEmpty) {
-      final retry = List<String>.from(_pendingDeletionPush);
-      for (final id in retry) {
-        try {
-          await _sb
-              .from('transactions')
-              .update({'deleted_at': DateTime.now().toUtc().toIso8601String()})
-              .eq('id', id);
-          _pendingDeletionPush.remove(id);
-        } catch (_) {
-          try {
-            await _sb
-                .from('loans')
-                .update({'deleted_at': DateTime.now().toUtc().toIso8601String()})
-                .eq('id', id);
-            _pendingDeletionPush.remove(id);
-          } catch (_) {}
-        }
-      }
-    }
+    // 把之前"标记删除"失败的条目批量补推（持久化队列，重启也不会丢）
+    await flushPendingDeletions();
+
+    // 清理同名去重遗留在云端的垃圾行（账户/分类）
+    await _flushDedupDeletes();
 
     if (errs.isNotEmpty) {
       throw Exception('共 ${errs.length} 条上传失败，例：${errs.first}');
@@ -914,10 +1274,13 @@ class DataRepository {
     // 云端可能同时存在「购物(内置固定 id)」和「购物(早期旧 id)」两种记录，
     // 按 id 求并集会把它们都留下 ⇒ 记账页出现一堆重复分类。
     // 这里以"内置 id 优先"为准则合并同名分类，并把流水上的 categoryId 归并过去。
-    final (dedupedCats, dedupedTx) = _dedupeCategoriesByName(mergedCat, mergedTx);
+    final (dedupedCats, txAfterCat) = _dedupeCategoriesByName(mergedCat, mergedTx);
+
+    // ⚠️ 账户同理（上一版只处理了分类，导致账户下拉里出现「银行卡/支付宝/现金」各两条）。
+    final (dedupedAccs, dedupedTx) = _dedupeAccountsByName(merged, txAfterCat);
 
     return AppData(
-      accounts: merged,
+      accounts: dedupedAccs,
       categories: dedupedCats,
       // 墓碑过滤：删掉的东西**永远不参与合并**，否则会被另一台设备"复活"
       transactions: dedupedTx.where((t) => !isTombstoned(t.id)).toList(),
@@ -925,7 +1288,40 @@ class DataRepository {
     );
   }
 
-  /// 分类按**名称**去重（内置 id 优先），并把流水的 categoryId 归并到保留条。
+  /// 账户按**名称**去重（内置 id 优先），并把流水的 accountId 归并到保留条。
+  /// 和分类同一套规则：早期版本用随机 id 建过「现金/银行卡/支付宝/微信」，
+  /// 后来改成内置固定 id，云端于是同时存在两套 ⇒ 下拉里同名账户出现两次。
+  (List<Account>, List<Txn>) _dedupeAccountsByName(
+      List<Account> accs, List<Txn> txns) {
+    final builtInIds = {for (final a in builtInAccounts()) a.id};
+    final groups = <String, List<Account>>{};
+    for (final a in accs) {
+      groups.putIfAbsent(a.name, () => []).add(a);
+    }
+
+    final keepIdByDupId = <String, String>{};
+    final kept = <Account>[];
+    for (final list in groups.values) {
+      final keep = list.firstWhere((a) => builtInIds.contains(a.id),
+          orElse: () => list.first);
+      kept.add(keep);
+      for (final a in list) {
+        if (a.id == keep.id) continue;
+        keepIdByDupId[a.id] = keep.id;
+        // 非内置的重复账户在云端要真删掉（内置账户本来就不在云端）
+        if (!builtInIds.contains(a.id)) _pendingAccountDeletes.add(a.id);
+      }
+    }
+    if (keepIdByDupId.isEmpty) return (accs, txns);
+
+    final fixedTx = txns.map((t) {
+      final to = keepIdByDupId[t.accountId];
+      return to == null ? t : t.copyWith(accountId: to);
+    }).toList();
+    return (kept, fixedTx);
+  }
+
+  /// 分类按**名称**去重（内置 id 优先），并把流水上的 categoryId 归并到保留条。
   /// 返回 (去重后的分类, 归并后的流水)。
   (List<Category>, List<Txn>) _dedupeCategoriesByName(
       List<Category> cats, List<Txn> txns) {
@@ -942,7 +1338,9 @@ class DataRepository {
           orElse: () => list.first);
       kept.add(keep);
       for (final c in list) {
-        if (c.id != keep.id) keepIdByDupId[c.id] = keep.id;
+        if (c.id == keep.id) continue;
+        keepIdByDupId[c.id] = keep.id;
+        if (!builtInIds.contains(c.id)) _pendingCategoryDeletes.add(c.id);
       }
     }
     if (keepIdByDupId.isEmpty) return (cats, txns);
@@ -975,8 +1373,11 @@ class DataRepository {
     await saveLocal(merged);
 
     // ② 再尽力回推到云端：失败不阻断，错误留给同步页展示
+    //
+    // **只推差异**：传入云端快照，pushAll 内部只发"云端没有的 / 本地更新的"行。
+    // 以前每次登录/启动都整批上传 277 条，既慢又容易把反代打到 reset。
     try {
-      await pushAll(merged);
+      await pushAll(merged, onlyDiffAgainst: cloud);
     } catch (_) {
       // lastPushError 已在 pushAll 里记录
     }

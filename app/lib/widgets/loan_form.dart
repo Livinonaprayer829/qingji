@@ -8,17 +8,30 @@ void showLoanForm(BuildContext context, {Loan? editing, LoanType? initialType}) 
   showModalBottomSheet(
     context: context,
     isScrollControlled: true,
+    useSafeArea: true,
     backgroundColor: Colors.white,
     shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-    builder: (_) => Padding(
-      padding: EdgeInsets.only(
-          bottom: MediaQuery.of(context).viewInsets.bottom,
-          left: 16,
-          right: 16,
-          top: 16),
-      child: LoanForm(editing: editing, initialType: initialType),
-    ),
+    builder: (ctx) {
+      // 同 transaction_form：必须用 builder 自己的 ctx 读 viewInsets，
+      // 用外层 context 只会在打开时算一次 ⇒ 键盘弹出后输入框被挡住。
+      final mq = MediaQuery.of(ctx);
+      final bottomInset = mq.viewInsets.bottom;
+      final maxH = (mq.size.height - bottomInset) * 0.92;
+
+      return AnimatedPadding(
+        duration: const Duration(milliseconds: 150),
+        curve: Curves.easeOut,
+        padding: EdgeInsets.only(bottom: bottomInset),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxH),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+            child: LoanForm(editing: editing, initialType: initialType),
+          ),
+        ),
+      );
+    },
   );
 }
 

@@ -7,14 +7,32 @@ void showTxnForm(BuildContext context, {Txn? editing, DateTime? initialDate}) {
   showModalBottomSheet(
     context: context,
     isScrollControlled: true,
+    useSafeArea: true,
     backgroundColor: Colors.white,
     shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-    builder: (_) => Padding(
-      padding: EdgeInsets.only(
-          bottom: MediaQuery.of(context).viewInsets.bottom, left: 16, right: 16, top: 16),
-      child: TxnForm(editing: editing, initialDate: initialDate),
-    ),
+    builder: (ctx) {
+      // ⚠️ 必须用 **builder 自己的 ctx** 读 viewInsets：
+      // 用外面传进来的 context，只会在弹窗打开那一刻算一次，
+      // 键盘弹出后不会重建 ⇒ 备注输入框被键盘挡住（只能盲打）。
+      final mq = MediaQuery.of(ctx);
+      final bottomInset = mq.viewInsets.bottom;
+      // 可用高度 = 屏幕高度 - 键盘高度，再留一点余量，避免内容超出屏幕
+      final maxH = (mq.size.height - bottomInset) * 0.92;
+
+      return AnimatedPadding(
+        duration: const Duration(milliseconds: 150),
+        curve: Curves.easeOut,
+        padding: EdgeInsets.only(bottom: bottomInset),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxH),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+            child: TxnForm(editing: editing, initialDate: initialDate),
+          ),
+        ),
+      );
+    },
   );
 }
 
