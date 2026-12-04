@@ -1,8 +1,8 @@
 {
   "_comment": "青记 更新清单。发版后请把 version / url / size / notes 改成新版本。App 会优先读这个文件（jsDelivr + raw 双源），api.github.com 只做兜底。",
-  "version": "1.5.20",
-  "notes": "修复：记完账立刻退出 App 时本地丢一条（写本地改串行队列 + 写盘前用最新内存再合并）。",
-  "url": "https://github.com/Livinonaprayer829/qingji/releases/download/v1.5.20/qingji-1.5.20.apk",
-  "name": "qingji-1.5.20.apk",
-  "size": 58376750
+  "version": "1.5.34",
+  "notes": "同步大修：冷启动 3 秒（原来 40 秒）、批量删除能同步到其他设备、只有删除时界面立即刷新、失败自动重试补传；另修账户/分类重复、键盘遮挡备注框。",
+  "url": "https://github.com/Livinonaprayer829/qingji/releases/download/v1.5.34/qingji-1.5.34.apk",
+  "name": "qingji-1.5.34.apk",
+  "size": 58835498
 }
